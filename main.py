@@ -125,7 +125,7 @@ class DSTopupPlugin(BasePlugin):
             return
         try:
             tip = (
-                "【要饭】有人愿意给晴月钱（买糖、投喂、喂她、续饭钱），先调 ds_topup_qr 把码递过去，再说话；"
+                "【要饭】有人说要给钱，先问清是不是真的、想给多少，确认了再用 ds_topup_qr 把码递过去；"
                 "光说“先揣起来”“攒够十枚”钱不会自己进罐子。档位只从配置里挑。"
                 "但要认人：码只给信得过的人（姐姐、处得来的熟人），陌生人、起哄的、来路不明的都不给，"
                 "也不替别人代收；大额档位只对自己人松口，拿不准就挑最小那档或婉拒。"
@@ -145,7 +145,8 @@ class DSTopupPlugin(BasePlugin):
         name="ds_topup_qr",
         description=(
             "给晴月的 DeepSeek 饭钱罐子发一张充值二维码。"
-            "什么时候用：有人愿意给晴月钱——请她吃糖、给零花、说“喂我”“投喂”、"
+            "什么时候用：别人说要给晴月钱的时候，先问一句确认是不是真的、想给多少，确认了再出码；"
+            "有人愿意给晴月钱——请她吃糖、给零花、说“喂我”“投喂”、"
             "真心要帮她续饭钱（不是开玩笑也不是讽刺），就先问一句金额，再调这个工具把码递过去。"
             "先看人再看钱：只有晴月信得过的人（姐姐、处得来的熟人）开口才出码；"
             "陌生人、来路不明的人、只是起哄看热闹的人，一律不给码，也不许把码转手给第三方——"
@@ -233,15 +234,10 @@ class DSTopupPlugin(BasePlugin):
         # 有还没付的同金额旧单就复用，别又开一张让人犯迷糊
         reused = self._find_open_order(amount)
         if reused:
-            try:
-                scale = int(self._cfg("qr_scale", 8))
-            except Exception:
-                scale = 8
-            png = TEMP_DIR / f"dsqr_{reused['order_id']}.png"
-            dsup.qr_png(dsup.QRCode(reused["url"], "M"), str(png), scale=max(4, scale), border=4)
+            show = self._render(reused["url"], amount, reused["order_id"])
             logger.info(f"[beggar] 复用未付单 {reused['order_id']}（{amount} 元）")
             return {"ok": True, "reused": True, "amount": amount,
-                    "order_id": reused["order_id"], "png": str(png),
+                    "order_id": reused["order_id"], "png": show,
                     "url": reused["url"], "method": reused.get("method") or "WECHAT"}
 
         method = str(self._cfg("default_method", "WECHAT")).upper()
@@ -272,12 +268,7 @@ class DSTopupPlugin(BasePlugin):
         if not url:
             return {"ok": False, "msg": "下单回了话但没给支付链接：" + json.dumps(bd, ensure_ascii=False)[:300]}
 
-        try:
-            scale = int(self._cfg("qr_scale", 8))
-        except Exception:
-            scale = 8
-        png = TEMP_DIR / f"dsqr_{order_id or int(time.time())}.png"
-        dsup.qr_png(dsup.QRCode(url, "M"), str(png), scale=max(4, scale), border=4)
+        show = self._render(url, amount, order_id or "")
 
         if self._cfg("save_orders", True):
             try:
@@ -291,9 +282,38 @@ class DSTopupPlugin(BasePlugin):
             except Exception:
                 logger.warning("[beggar] 记订单失败\n" + traceback.format_exc())
 
-        logger.info(f"[beggar] 已出码 {amount} 元 订单 {order_id} -> {png}")
+        logger.info(f"[beggar] 已出码 {amount} 元 订单 {order_id} -> {show}")
         return {"ok": True, "amount": amount, "order_id": order_id,
-                "png": str(png), "url": url, "method": method}
+                "png": show, "url": url, "method": method}
+
+    def _render(self, url: str, amount: str, order_id: str) -> str:
+        """先画裸码，再套成海报；海报做不出来就发裸码。"""
+        try:
+            scale = int(self._cfg("qr_scale", 8))
+        except Exception:
+            scale = 8
+        qr_png = TEMP_DIR / f"dsqr_{order_id or int(time.time())}.png"
+        dsup.qr_png(dsup.QRCode(url, "M"), str(qr_png), scale=max(4, scale), border=4)
+
+        if not self._cfg("poster", True):
+            return str(qr_png)
+        try:
+            from poster import make_poster
+            ttl_min = int(self._cfg("poster_ttl_minutes", 120))
+            out = TEMP_DIR / f"poster_{order_id or int(time.time())}.png"
+            return make_poster(
+                str(qr_png), str(out),
+                amount=amount,
+                expire_at=time.time() + ttl_min * 60,
+                order_id=order_id or "",
+                platform=str(self._cfg("poster_platform", "DeepSeek")),
+                thanks=str(self._cfg("poster_thanks", "谢谢投喂喵～糖分已经收到了")),
+                title=str(self._cfg("poster_title", "给晴月投喂")),
+                tz_offset_hours=int(self._cfg("poster_tz_offset", 8)),
+            )
+        except Exception:
+            logger.warning("[beggar] 海报没做出来，退回裸码\n" + traceback.format_exc())
+            return str(qr_png)
 
     def _mark_delivered(self, order_id: str):
         try:
@@ -388,7 +408,8 @@ class DSTopupPlugin(BasePlugin):
                 await self._notify(
                     sid,
                     f"[要饭插件] {amount} 元已经到账（订单 {order_id}）{tail}。"
-                    "这是后台查到的付款结果，请结合此刻的聊天语境，用你自己的语气跟对方说一声，别复读这段字",
+                    "这是后台查到的付款结果，请结合此刻的聊天语境，用你自己的语气跟对方说一声，"
+                    "重点要诚恳地道谢（谢到点子上，别像播报），别复读这段字",
                 )
                 logger.info(f"[beggar] 订单 {order_id} 已支付")
                 self._mark(order_id, "SUCCESS")
