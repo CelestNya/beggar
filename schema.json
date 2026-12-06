@@ -1,0 +1,107 @@
+{
+    "email": {
+        "type": "string",
+        "name": "邮箱",
+        "default": "",
+        "hint": "DeepSeek 平台的登录邮箱；只用手机号登录的话可以空着"
+    },
+    "password": {
+        "type": "sensitive",
+        "name": "密码",
+        "default": "",
+        "hint": "只存在本机配置里，用来换 token 和自动重登"
+    },
+    "mobile": {
+        "type": "string",
+        "name": "手机号",
+        "default": "",
+        "hint": "短信验证码登录用的手机号，账密登不进去时靠它"
+    },
+    "area_code": {
+        "type": "string",
+        "name": "区号",
+        "default": "+86",
+        "hint": "手机号区号，默认 +86"
+    },
+    "amounts": {
+        "type": "list",
+        "name": "固定金额档位",
+        "default": [
+            "1",
+            "10",
+            "50",
+            "100"
+        ],
+        "hint": "只能从这些档位里挑一个，工具传别的值会被拒绝"
+    },
+    "default_method": {
+        "type": "string",
+        "name": "默认支付方式",
+        "options": [
+            "WECHAT",
+            "ALIPAY",
+            "CMB_UNIONPAY"
+        ],
+        "default": "WECHAT",
+        "hint": "微信 / 支付宝 / 云闪付"
+    },
+    "fallback_method": {
+        "type": "string",
+        "name": "备用支付方式",
+        "options": [
+            "WECHAT",
+            "ALIPAY",
+            "CMB_UNIONPAY"
+        ],
+        "default": "ALIPAY",
+        "hint": "主方式拉不起来时换这个"
+    },
+    "auto_report": {
+        "type": "switch",
+        "name": "自动回报付款",
+        "default": true,
+        "hint": "出码后在后台盯单，付成功了主动说一声，超时或失败也会说一句"
+    },
+    "silent_expire": {
+        "type": "switch",
+        "name": "超时静默",
+        "default": true,
+        "hint": "开着的话，码过期只记日志，不主动说话；关掉才会提一句"
+    },
+    "notify_session": {
+        "type": "string",
+        "name": "回报目标会话",
+        "default": "",
+        "hint": "形如 qq:dm:123456789；留空就报给最近一次说话的那个会话"
+    },
+    "poll_interval": {
+        "type": "integer",
+        "name": "查单间隔（秒）",
+        "default": 4,
+        "hint": "越小越及时，也别太频"
+    },
+    "poll_timeout": {
+        "type": "integer",
+        "name": "盯单时长（秒）",
+        "default": 480,
+        "hint": "超过这个时间还没付就报一句作废"
+    },
+    "sms_port": {
+        "type": "integer",
+        "name": "浏览器调试端口",
+        "default": 9222,
+        "hint": "发短信用的 headless chromium 调试端口；被占用就换一个，例如 9223"
+    },
+    "qr_scale": {
+        "type": "integer",
+        "name": "二维码像素倍率",
+        "default": 8,
+        "hint": "每个模块多少像素，8 大概是 400×400"
+    },
+    "save_orders": {
+        "type": "switch",
+        "name": "记录订单",
+        "default": true,
+        "hint": "把下过的单存进插件数据目录，方便事后对账"
+    }
+}
