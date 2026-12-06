@@ -54,6 +54,39 @@
         "default": "ALIPAY",
         "hint": "主方式拉不起来时换这个"
     },
+    "poster": {
+        "type": "switch",
+        "name": "做成海报",
+        "default": true,
+        "hint": "开着就把二维码套成带金额、有效期、感谢语的海报图"
+    },
+    "poster_title": {
+        "type": "text",
+        "name": "海报标题",
+        "default": "给晴月投喂"
+    },
+    "poster_platform": {
+        "type": "text",
+        "name": "海报平台名",
+        "default": "DeepSeek"
+    },
+    "poster_thanks": {
+        "type": "text",
+        "name": "海报感谢语",
+        "default": "谢谢投喂喵～糖分已经收到了",
+        "hint": "可以换行写成两三句"
+    },
+    "poster_ttl_minutes": {
+        "type": "integer",
+        "name": "海报有效期（分钟）",
+        "default": 120
+    },
+    "poster_tz_offset": {
+        "type": "integer",
+        "name": "时区偏移（小时）",
+        "default": 8,
+        "hint": "画面上显示的有效期用这个时区，国内填 8"
+    },
     "auto_report": {
         "type": "switch",
         "name": "自动回报付款",
