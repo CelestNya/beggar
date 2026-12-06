@@ -24,9 +24,18 @@
 `email` / `password` / `mobile` / `area_code`、`amounts`（固定档位）、`default_method` / `fallback_method`、
 `auto_report`、`silent_expire`、`notify_session`、`poll_interval`、`poll_timeout`、`sms_port`、`qr_scale`、`save_orders`
 
+## 海报
+
+出码后会自动套一张海报：金额、平台、有效期、订单尾号、感谢语都在上面。
+海报用 Pillow + Noto CJK 画，画不出来就老老实实发裸码，不影响收款。
+
+可调：`poster`（开关）、`poster_title`、`poster_platform`、`poster_thanks`（感谢语，可多行）、
+`poster_ttl_minutes`（画面上写的有效期，默认 120 分钟）、`poster_tz_offset`（默认 +8）。
+
 ## 依赖
 
-无第三方依赖。`dsup.py` 是零依赖客户端，内置 QR 编码器与 PNG 写出器。
+`dsup.py` 是零依赖客户端，内置 QR 编码器与 PNG 写出器；
+海报那层要 `pip install pillow`（可选，装不上就退化发裸码）。
 短信那条路要本机有 chromium（root 下必须 `--no-sandbox`，已自动加）。
 
 ## 踩过的坑
