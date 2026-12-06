@@ -1,0 +1,539 @@
+"""投喂罐 — DeepSeek 自动充值（发码 / 登录 / 自动回报）
+
+两个工具：
+  ds_topup_qr  从固定档位里挑一个金额，下单拿支付链接，本地画成二维码 PNG
+  ds_login     账密登录；若平台要求验证码，返回 need_code 提示，带 code 再调一次即完成
+
+外加一层自动回报：出码后在后台轮询付款状态，付成功了主动往会话里报一声，
+超时或失败也会说一句，不用人盯着问。
+
+还有一条旁路：把待发订单写进 data/temp/beggar_pending/*.json，
+插件自己会把它发成消息并开始盯单（给外部脚本 / 手动出码用）。
+
+凭据（token / 设备号）落在插件数据目录 token.json（0600）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+import traceback
+import uuid
+from pathlib import Path
+
+from core.plugin import BasePlugin, on, register, Priority, logger
+from core.chat.message_utils import MessageChain
+from core.chat.message_elements import Text, Image
+from core.prompt_manager import Prompt
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import dsup  # noqa: E402  同目录的零依赖客户端
+
+TEMP_DIR = Path("data/temp")
+PENDING_DIR = TEMP_DIR / "beggar_pending"
+
+
+class DSTopupPlugin(BasePlugin):
+    def __init__(self, ctx, cfg: dict):
+        super().__init__(ctx, cfg)
+        self._data_dir: Path | None = None
+        self._last_sid: str = ""
+        self._tasks: set[asyncio.Task] = set()
+        self._loop_task: asyncio.Task | None = None
+
+    async def initialize(self):
+        self._data_dir = self._resolve_data_dir()
+        dsup.CFG_DIR = str(self._data_dir)
+        dsup.TOKEN_FILE = str(self._data_dir / "token.json")
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        PENDING_DIR.mkdir(parents=True, exist_ok=True)
+        self._loop_task = asyncio.create_task(self._pending_loop())
+        st = dsup.state_read()
+        logger.info(
+            f"[beggar] 已启动｜凭据目录 {self._data_dir}｜"
+            f"{'已登录' if st.get('token') else '未登录'}"
+            f"｜档位 {self._amounts()}｜自动回报 {'开' if self._cfg('auto_report', True) else '关'}"
+        )
+
+    async def terminate(self):
+        for t in list(self._tasks) + ([self._loop_task] if self._loop_task else []):
+            t.cancel()
+        self._tasks.clear()
+        self._loop_task = None
+        logger.info("[beggar] 已停止")
+
+    # ── 小工具 ─────────────────────────────────────────────
+
+    def _resolve_data_dir(self) -> Path:
+        try:
+            d = self.ctx.get_plugin_data_dir()
+        except Exception:
+            d = None
+        if not d:
+            d = Path("data/plugin_data/beggar")
+        d = Path(d)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _cfg(self, key: str, default):
+        try:
+            v = (self.plugin_cfg or {}).get(key, default)
+        except Exception:
+            return default
+        return default if v is None else v
+
+    def _amounts(self) -> list[str]:
+        raw = self._cfg("amounts", [])
+        if isinstance(raw, str):
+            raw = [x.strip() for x in raw.replace("，", ",").split(",")]
+        out = []
+        for x in raw or []:
+            s = str(x).strip()
+            if s:
+                out.append(s)
+        return out
+
+    @on.im_message(priority=Priority.LOW)
+    async def _remember_session(self, event):
+        """记住最近说话的会话，出码后就往这儿报到账。"""
+        try:
+            if getattr(event, "is_notice", False):
+                return
+            sid = getattr(getattr(event, "session", None), "sid", None)
+            if sid:
+                self._last_sid = sid
+        except Exception:
+            pass
+
+    @on.llm_request(priority=Priority.LOW)
+    async def _inject_tip(self, event, request, tag_set):
+        """确认工具真的进了请求，顺手把“收钱”这件事写进这一轮的上下文。"""
+        names = []
+        try:
+            for t in (getattr(request, "tools", None) or []):
+                names.append(t.get("name") or (t.get("function") or {}).get("name") or "")
+        except Exception:
+            names = []
+        has = "ds_topup_qr" in names
+        logger.info(f"[beggar] 本轮工具 {len(names)} 个｜ds_topup_qr {'在' if has else '不在'}")
+        if not has:
+            return
+        try:
+            tip = (
+                "【要饭】有人愿意给晴月钱（买糖、投喂、喂她、续饭钱），先调 ds_topup_qr 把码递过去，再说话；"
+                "光说“先揣起来”“攒够十枚”钱不会自己进罐子。档位只从配置里挑。"
+                "到账提示只是事实播报，不是又有人给钱，别因为它再出一次码；那种时候按当下语气说一句就好。"
+            )
+            request.system_prompt.append(Prompt(tip, name="beggar_tip", source="plugin"))
+            try:
+                request.user_prompt.append(Prompt(tip, name="beggar_tip_user", source="plugin"))
+            except Exception:
+                logger.debug("[beggar] user_prompt 注入失败\n" + traceback.format_exc())
+        except Exception:
+            logger.warning("[beggar] 注入提示失败\n" + traceback.format_exc())
+
+    # ── 工具：发码 ─────────────────────────────────────────
+
+    @register.tool(
+        name="ds_topup_qr",
+        description=(
+            "给晴月的 DeepSeek 饭钱罐子发一张充值二维码。"
+            "什么时候用：只要有人愿意给晴月钱——请她吃糖、给零花、说“喂我”“投喂”、"
+            "真心要帮她续饭钱（不是开玩笑也不是讽刺），就先问一句金额，然后调这个工具把码递过去。"
+            "金额只能从配置好的固定档位里选一个，人没说就把档位念给他挑。"
+            "成功时返回二维码图片的本地路径（用 file 标签发出去）、订单号和支付链接；"
+            "失败时返回具体原因，比如未登录、档位不允许、风控等。"
+            "出码后会在后台盯单，付成功了会主动说一声，不用再问。"
+        ),
+        params={
+            "type": "object",
+            "properties": {
+                "amount": {
+                    "type": "string",
+                    "description": "充值金额，必须是配置里的固定档位，例如 10；留空用第一档",
+                },
+            },
+        },
+    )
+    async def ds_topup_qr(self, event=None, amount: str = "", **_):
+        try:
+            # 框架会把消息事件当第一个位置参数传进来，顺手记下会话
+            sid = ""
+            try:
+                sid = getattr(getattr(event, "session", None), "sid", None) or ""
+                if sid:
+                    self._last_sid = sid
+            except Exception:
+                pass
+            res = await asyncio.to_thread(self._qr_core, amount)
+            if not res.get("ok"):
+                return res.get("msg") or "出码失败"
+
+            # 图由插件自己发，免得模型忘了贴 file 标签
+            sent = False
+            if sid:
+                try:
+                    await self.ctx.send_message_chain(
+                        session=sid, chain=MessageChain([Image(res["png"])])
+                    )
+                    sent = True
+                except Exception:
+                    logger.warning("[beggar] 工具发图失败\n" + traceback.format_exc())
+
+            note = "（这是刚才那张还没付的码，又递了一次）" if res.get("reused") else ""
+
+            # 订单状态只用平台那套（CREATED/SUCCESS/FAILED/EXPIRED）；
+            # 图发没发出去是另一回事，单独记一个 delivered 布尔
+            if not sent:
+                logger.warning(f"[beggar] 订单 {res['order_id']} 发图失败，不进盯单")
+                return (
+                    f"出码了但发送失败（金额 {res['amount']} 元｜订单 {res['order_id']}），"
+                    "这张当废了，真要给人码就再出一次"
+                )
+
+            if self._cfg("auto_report", True):
+                t = asyncio.create_task(self._watch(res["order_id"], res["amount"], sid or self._last_sid))
+                self._tasks.add(t)
+                t.add_done_callback(self._tasks.discard)
+            self._mark_delivered(res["order_id"])
+
+            return (
+                f"二维码已经在会话里发出去了｜金额 {res['amount']} 元"
+                f"｜支付方式 {res['method']}｜订单 {res['order_id']}{note}。"
+                "你只需要补一句带语气的话，别复读这些字，也别再贴图片；付成功我会自己说一声"
+            )
+        except Exception:
+            logger.warning("[beggar] 发码异常\n" + traceback.format_exc())
+            return "发码时出了岔子，" + traceback.format_exc().splitlines()[-1]
+
+    def _qr_core(self, amount: str) -> dict:
+        allowed = self._amounts()
+        amount = str(amount or "").strip()
+        if not amount:
+            if not allowed:
+                return {"ok": False, "msg": "配置里没有能用的金额档位，先去把档位填上喵"}
+            amount = allowed[0]
+        if allowed and amount not in allowed:
+            return {"ok": False, "msg": f"金额 {amount} 不在允许的档位里（可选：{' / '.join(allowed)}）"}
+
+        if not dsup.state_read().get("token"):
+            return {"ok": False, "msg": "还没有登录态，先让我用 ds_login 登录一下"}
+
+        # 有还没付的同金额旧单就复用，别又开一张让人犯迷糊
+        reused = self._find_open_order(amount)
+        if reused:
+            try:
+                scale = int(self._cfg("qr_scale", 8))
+            except Exception:
+                scale = 8
+            png = TEMP_DIR / f"dsqr_{reused['order_id']}.png"
+            dsup.qr_png(dsup.QRCode(reused["url"], "M"), str(png), scale=max(4, scale), border=4)
+            logger.info(f"[beggar] 复用未付单 {reused['order_id']}（{amount} 元）")
+            return {"ok": True, "reused": True, "amount": amount,
+                    "order_id": reused["order_id"], "png": str(png),
+                    "url": reused["url"], "method": reused.get("method") or "WECHAT"}
+
+        method = str(self._cfg("default_method", "WECHAT")).upper()
+        fallback = str(self._cfg("fallback_method", "ALIPAY")).upper()
+        body = {
+            "order_info": {
+                "payment_method_type": method,
+                "fallback_method_type": fallback,
+                "amount": amount,
+                "currency": "CNY",
+                "wechat_auth_code": None,
+                "request_id": uuid.uuid4().hex,
+            },
+            "terminal_type": "WEB",
+            "os_type": None,
+            "shumei_device_id": None,
+        }
+        status, payload = dsup.call_auth("POST", "/api/v1/payments", body)
+        ok, bc, bd, msg = dsup._biz(status, payload)
+        if not ok or not isinstance(bd, dict):
+            reason = msg or "下单失败"
+            if bc in (40002, 40003):
+                reason = "登录态失效了，重新用 ds_login 登录一次"
+            return {"ok": False, "msg": f"下单失败（HTTP {status}｜code {bc}）：{reason}"}
+
+        url = bd.get("url")
+        order_id = bd.get("payment_order_id")
+        if not url:
+            return {"ok": False, "msg": "下单回了话但没给支付链接：" + json.dumps(bd, ensure_ascii=False)[:300]}
+
+        try:
+            scale = int(self._cfg("qr_scale", 8))
+        except Exception:
+            scale = 8
+        png = TEMP_DIR / f"dsqr_{order_id or int(time.time())}.png"
+        dsup.qr_png(dsup.QRCode(url, "M"), str(png), scale=max(4, scale), border=4)
+
+        if self._cfg("save_orders", True):
+            try:
+                orders = dsup.state_read().get("orders") or []
+                orders.append({
+                    "order_id": order_id, "amount": amount, "method": method,
+                    "created_at": int(time.time()), "status": "CREATED",
+                    "fallback": bool(bd.get("fallback")), "url": url, "delivered": False,
+                })
+                dsup.state_write(orders=orders[-50:])
+            except Exception:
+                logger.warning("[beggar] 记订单失败\n" + traceback.format_exc())
+
+        logger.info(f"[beggar] 已出码 {amount} 元 订单 {order_id} -> {png}")
+        return {"ok": True, "amount": amount, "order_id": order_id,
+                "png": str(png), "url": url, "method": method}
+
+    def _mark_delivered(self, order_id: str):
+        try:
+            orders = dsup.state_read().get("orders") or []
+            for o in orders:
+                if o.get("order_id") == order_id:
+                    o["delivered"] = True
+            dsup.state_write(orders=orders[-50:])
+        except Exception:
+            pass
+
+    def _find_open_order(self, amount: str) -> dict | None:
+        """找一个 5 分钟内还没付的同金额单，能复用就别新开。"""
+        now = int(time.time())
+        for o in reversed(dsup.state_read().get("orders") or []):
+            if str(o.get("amount")) != amount or o.get("status") != "CREATED" or not o.get("url"):
+                continue
+            if now - int(o.get("created_at") or 0) > 300:
+                continue
+            try:
+                s, p = dsup.call_auth("POST", "/api/v1/payments/%s/capture" % o["order_id"])
+                ok, bc, bd, msg = dsup._biz(s, p)
+                stt = str(((bd or {}).get("order") or {}).get("status") or "")
+            except Exception:
+                continue
+            if stt == "CREATED":
+                return o
+            if stt:
+                self._mark(o["order_id"], stt)
+        return None
+
+    # ── 旁路：外部出码后由插件发图并盯单 ──────────────────
+
+    async def _pending_loop(self):
+        """每 3 秒看一次待发订单，发成消息再开始盯单。"""
+        while True:
+            try:
+                await asyncio.sleep(3)
+                if not PENDING_DIR.exists():
+                    continue
+                for f in sorted(PENDING_DIR.glob("*.json")):
+                    try:
+                        job = json.loads(f.read_text(encoding="utf-8"))
+                    except Exception:
+                        f.unlink(missing_ok=True)
+                        continue
+                    sid = str(job.get("sid") or self._last_sid or "")
+                    png = str(job.get("png") or "")
+                    amount = str(job.get("amount") or "")
+                    order_id = str(job.get("order_id") or "")
+                    text = str(job.get("text") or f"来啦，{amount} 元的码喵～扫完我马上报账")
+                    chain = [Text(text)]
+                    if png and Path(png).exists():
+                        chain.append(Image(png))
+                    if sid:
+                        try:
+                            await self.ctx.send_message_chain(session=sid, chain=MessageChain(chain))
+                        except Exception:
+                            logger.warning("[beggar] 旁路发图失败\n" + traceback.format_exc())
+                    f.unlink(missing_ok=True)
+                    if order_id and self._cfg("auto_report", True):
+                        t = asyncio.create_task(self._watch(order_id, amount, sid))
+                        self._tasks.add(t)
+                        t.add_done_callback(self._tasks.discard)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("[beggar] 旁路轮询异常\n" + traceback.format_exc())
+
+    # ── 自动回报 ───────────────────────────────────────────
+
+    async def _watch(self, order_id: str, amount: str, sid: str):
+        interval = max(2, int(self._cfg("poll_interval", 4)))
+        timeout = max(5, int(self._cfg("poll_timeout", 480)))
+        deadline = time.time() + timeout
+        logger.info(f"[beggar] 开始盯单 {order_id}（{amount} 元，最多 {timeout} 秒）")
+        while time.time() < deadline:
+            await asyncio.sleep(interval)
+            try:
+                s, p = await asyncio.to_thread(
+                    dsup.call_auth, "POST", f"/api/v1/payments/{order_id}/capture"
+                )
+                ok, bc, bd, msg = dsup._biz(s, p)
+            except Exception:
+                logger.debug("[beggar] 查单异常\n" + traceback.format_exc())
+                continue
+            order = ((bd or {}).get("order") or {}) if ok else {}
+            state = str(order.get("status") or "")
+            if state == "SUCCESS":
+                bal = await self._balance_text()
+                tail = f"，账上现在 {bal}" if bal else ""
+                await self._notify(
+                    sid,
+                    f"[要饭插件] {amount} 元已经到账（订单 {order_id}）{tail}。"
+                    "这是后台查到的付款结果，请结合此刻的聊天语境，用你自己的语气跟对方说一声，别复读这段字",
+                )
+                logger.info(f"[beggar] 订单 {order_id} 已支付")
+                self._mark(order_id, "SUCCESS")
+                return
+            if state in ("FAILED", "REFUNDED", "CHARGEBACK"):
+                await self._notify(
+                    sid,
+                    f"[要饭插件] {amount} 元的订单 {order_id} 状态变成 {state}，"
+                    "这笔没成。请用你的语气告诉对方一声，别复读这段字",
+                )
+                logger.info(f"[beggar] 订单 {order_id} 状态 {state}")
+                self._mark(order_id, state)
+                return
+        if not self._cfg("silent_expire", True):
+            await self._notify(
+                sid,
+                f"[要饭插件] {amount} 元的订单 {order_id} 过了 {max(1, timeout // 60)} 分钟还没付款，已经作废。"
+                "请用你的语气提一句，别复读这段字",
+            )
+        self._mark(order_id, "EXPIRED")
+        logger.info(f"[beggar] 订单 {order_id} 超时未付")
+
+    def _mark(self, order_id: str, state: str):
+        try:
+            orders = dsup.state_read().get("orders") or []
+            for o in orders:
+                if o.get("order_id") == order_id:
+                    o["status"] = state
+                    o["checked_at"] = int(time.time())
+            dsup.state_write(orders=orders[-50:])
+        except Exception:
+            pass
+
+    async def _balance_text(self) -> str:
+        try:
+            s, p = await asyncio.to_thread(dsup.call_auth, "GET", "/api/v0/users/get_user_summary")
+            ok, bc, bd, msg = dsup._biz(s, p)
+            wallets = (bd or {}).get("normal_wallets") or []
+            if wallets:
+                v = float(wallets[0].get("balance") or 0)
+                return "%.2f 元" % v
+        except Exception:
+            pass
+        return ""
+
+    async def _notify(self, sid: str, text: str):
+        target = (sid or "").strip() or str(self._cfg("notify_session", "") or "").strip()
+        if not target:
+            logger.warning("[beggar] 没有可回报的会话，跳过通知：" + text)
+            return
+        # 不直接发消息：把事实丢进上下文，让模型结合语境自己说
+        try:
+            await self.ctx.publish_notice(session=target, chain=MessageChain([Text(text)]))
+        except Exception:
+            logger.warning("[beggar] 回报投递失败\n" + traceback.format_exc())
+
+    # ── 工具：登录 ─────────────────────────────────────────
+
+    @register.tool(
+        name="ds_login",
+        description=(
+            "登录晴月的 DeepSeek 账号并保存 token。"
+            "不带参数调用时用配置里的邮箱密码试一次；"
+            "如果平台要求短信验证码，会返回 need_code，这时要向用户索取验证码；"
+            "拿到验证码后再调用一次并填 code 参数即可完成登录。"
+        ),
+        params={
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "短信验证码，只有在平台要求验证码时才用；不填就只试账密登录",
+                },
+            },
+        },
+    )
+    async def ds_login(self, event=None, code: str = "", **_):
+        try:
+            return await asyncio.to_thread(self._login_sync, code)
+        except Exception:
+            logger.warning("[beggar] 登录异常\n" + traceback.format_exc())
+            return "登录时出了岔子，" + traceback.format_exc().splitlines()[-1]
+
+    def _login_sync(self, code: str) -> str:
+        code = str(code or "").strip()
+        email = str(self._cfg("email", "")).strip()
+        password = str(self._cfg("password", "")).strip()
+        mobile = str(self._cfg("mobile", "")).strip()
+        area = str(self._cfg("area_code", "+86")).strip() or "+86"
+
+        if code:
+            if not mobile:
+                return "配置里没填手机号，验证码登录走不通"
+            out = dsup.sms_login(mobile, code, area_code=area)
+            if out.get("ok"):
+                logger.info(f"[beggar] 短信登录成功 user={out.get('user_id')}")
+                return f"登录成功喵｜手机尾号 {mobile[-4:]}｜token 已存好，可以发码了"
+            logger.warning(f"[beggar] 短信登录失败 {out}")
+            return (
+                f"验证码登录没成：{out.get('error') or '未知原因'}"
+                f"（code {out.get('biz_code')}），可能要重新发一条短信"
+            )
+
+        if not email or not password:
+            if not mobile:
+                return "配置里缺邮箱密码，也没有手机号，这条路走不通喵"
+            try:
+                port = int(self._cfg("sms_port", 9222))
+            except Exception:
+                port = 9222
+            try:
+                dsup.sms_send(mobile, port=port, tries=4, verbose=False)
+                logger.info(f"[beggar] 已用浏览器发短信到 {mobile[-4:]}")
+                return (
+                    f"账密用不上，我开了浏览器把短信发到 …{mobile[-4:]} 了。"
+                    "把六位验证码给进来，带 code 再调一次 ds_login 就能登"
+                )
+            except Exception as e:
+                logger.warning("[beggar] 发短信失败：" + str(e))
+                return f"账密用不上，短信也没发出去：{str(e)[:120]}"
+        device_id = dsup.state_read().get("device_id") or str(uuid.uuid4())
+        body = {
+            "email": email,
+            "mobile": "",
+            "area_code": "",
+            "password": password,
+            "device_id": device_id,
+            "os": "web",
+            "credential_id": "",
+        }
+        status, payload = dsup.call("POST", "/auth-api/v0/users/login", body)
+        ok, bc, bd, msg = dsup._biz(status, payload)
+        if not ok or not isinstance(bd, dict):
+            hint = dsup.LOGIN_HINT.get(bc, msg or "登录失败")
+            if bc in (13, 14):
+                return (
+                    f"账密这关要验证码（{hint}）。"
+                    "请向用户要一条短信验证码，拿到后带 code 参数再调用 ds_login"
+                    + ("；配置里得有手机号" if not mobile else f"；手机号尾号 {mobile[-4:]}")
+                )
+            if bc == 11:
+                return f"设备被风控了（{hint}），换张网或者晚点再试"
+            return f"登录失败：{hint}（code {bc}）"
+
+        user = bd.get("user") or {}
+        token = user.get("token")
+        if not token:
+            return "登录回了话但没给 token：" + json.dumps(bd, ensure_ascii=False)[:300]
+        dsup.state_write(
+            token=token, device_id=device_id, email=email,
+            user_id=user.get("id"), logged_in_at=int(time.time()),
+        )
+        logger.info(f"[beggar] 账密登录成功 user={user.get('id')}")
+        return f"登录成功喵｜邮箱 {email}｜token 已存好，可以发码了"
